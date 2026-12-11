@@ -25,4 +25,4 @@ class Mean(Sum):
 
     @property
     def current_value(self):
-        return self._sum / self._obs
+        return super().current_value / self._obs
