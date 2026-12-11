@@ -3,6 +3,7 @@ from itertools import islice
 from math import sqrt
 
 from rolling.base import RollingObject
+from rolling.stats._moments import central_moments
 
 
 class Skew(RollingObject):
@@ -21,13 +22,34 @@ class Skew(RollingObject):
     Complexity
     ----------
 
-    Update time:  O(1)
-    Memory usage: O(k)
+    Buffer bookkeeping per update:  O(1)
+    Computing the window value:      O(k)
+    Memory usage:                    O(k)
 
-    where k is the size of the rolling window
+    where k is the size of the rolling window.  The moment
+    calculation only scans the observations currently retained, so
+    neither the per-update work nor the storage grows with the number
+    of values already consumed.
 
     Notes
     -----
+
+    The skewness is the adjusted Fisher-Pearson statistic used by
+    pandas (and the batch ``_skew`` reference in the test suite):
+
+        sqrt(N * (N - 1)) * m3 / ((N - 2) * m2 ** (3/2))
+
+    where m2 and m3 are the population central moments of the window.
+
+    The central moments are evaluated from deviations relative to the
+    first observation of the window (see
+    :func:`rolling.stats._moments.central_moments`).  The statistic is
+    therefore invariant to adding a constant to every reading -- a
+    change of the sensor origin that used to drive the raw power sums
+    to catastrophic cancellation -- and a non-zero change of units
+    preserves the shape meaning (a positive scale leaves the skewness
+    unchanged, a negative scale reflects the distribution and flips
+    its sign).
 
     This implementation of rolling skewness is based
     on the pandas code here:
@@ -41,53 +63,36 @@ class Skew(RollingObject):
             raise ValueError("window_size must be greater than 2")
 
         self._buffer = deque(maxlen=self.window_size)
-        self._x1 = 0.0
-        self._x2 = 0.0
-        self._x3 = 0.0
 
+        # Consume all but the last window value; the first call to
+        # _update_window appends that final value and completes the
+        # first window.  Unlike the raw-moment implementation no
+        # placeholder value is inserted: the buffer always contains
+        # only real observations.
         for new in islice(self._iterator, self.window_size - 1):
             self._add_new(new)
-
-        # insert zero at the start of the buffer so that the
-        # the first call to update returns the correct value
-        self._buffer.appendleft(0)
 
     def _init_variable(self):
         if self.window_size <= 2:
             raise ValueError("window_size must be greater than 2")
 
         self._buffer = deque(maxlen=self.window_size)
-        self._x1 = 0.0
-        self._x2 = 0.0
-        self._x3 = 0.0
 
     def _init_indexed(self):
         self._buffer = deque()
-        self._x1 = 0.0
-        self._x2 = 0.0
-        self._x3 = 0.0
 
     def _add_new(self, new):
         self._buffer.append(new)
 
-        self._x1 += new
-        self._x2 += new * new
-        self._x3 += new * new * new
-
     def _remove_old(self):
-        old = self._buffer.popleft()
-
-        self._x1 -= old
-        self._x2 -= old * old
-        self._x3 -= old * old * old
+        self._buffer.popleft()
 
     def _update_window(self, new):
-        old = self._buffer[0]
+        # While the buffer is shorter than window_size (only the first
+        # fixed window is being completed) the append grows it; once it
+        # is full the maxlen deque automatically evicts the oldest
+        # observation.
         self._buffer.append(new)
-
-        self._x1 += new - old
-        self._x2 += new * new - old * old
-        self._x3 += new * new * new - old * old * old
 
     @property
     def current_value(self):
@@ -96,10 +101,7 @@ class Skew(RollingObject):
         if N < 3:
             return float("nan")
 
-        # compute moments
-        A = self._x1 / N
-        B = self._x2 / N - A * A
-        C = self._x3 / N - A * A * A - 3 * A * B
+        _, B, C, _ = central_moments(self._buffer)
 
         if B <= 1e-14:
             return float("nan")
